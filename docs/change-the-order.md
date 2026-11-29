@@ -10,11 +10,11 @@ Use this page to put the statuses or the tie-breakers in another order ([what ea
 
 ## Steps
 
-1. Open the config file. Its directory is printed by this command:
+1. Find the plugin's config directory:
    ```sh
    herdr plugin config-dir agent-queue
    ```
-2. Write `config.toml` there. This example puts working agents above finished ones and ignores the space:
+2. Write `config.toml` in that directory. This example puts working agents above finished ones and ignores the space:
    ```toml
    status_order = ["blocked", "working", "done", "idle", "unknown"]
    then = ["tab", "recent"]
