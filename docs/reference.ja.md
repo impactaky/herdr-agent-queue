@@ -13,6 +13,7 @@ Herdr の `config.toml` で `type = "plugin_action"` と `command = "agent-queue
 - `apply` は並び順を適用し、トークンを更新します。`status_order` または `then` を変えたら実行してください。プラグインを有効にし直すだけでは反映されません。
 
 <a id="settings"></a>
+
 ## プラグインの設定
 
 `herdr plugin config-dir agent-queue` が表示するディレクトリの `config.toml` に書きます。どの項目も省略できます。スヌーズの設定は次のスヌーズから有効です。それ以外の設定は `apply` で反映します。
