@@ -1,5 +1,7 @@
 # Put an agent aside
 
+[日本語](snooze.ja.md)
+
 Use this page when an agent waits on you but you cannot act yet ([how snooze ends](how-it-works.md#snooze)).
 
 ## Before you start

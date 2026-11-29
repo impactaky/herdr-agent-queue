@@ -1,5 +1,7 @@
 # Reference
 
+[日本語](reference.ja.md)
+
 ## Actions
 
 Bind these in `config.toml` as `type = "plugin_action"`, `command = "agent-queue.<id>"`.

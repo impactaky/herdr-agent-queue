@@ -1,5 +1,7 @@
 # Install and see the queue
 
+[日本語](start.ja.md)
+
 Use this page to install the plugin and get the queue in your sidebar ([why this order](how-it-works.md#status)).
 
 ## Before you start

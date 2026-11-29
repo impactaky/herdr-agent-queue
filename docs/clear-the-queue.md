@@ -1,5 +1,7 @@
 # Clear the queue
 
+[日本語](clear-the-queue.ja.md)
+
 Use this page to go through the agents that need you, one after another ([why the walk stays steady](how-it-works.md#steady)).
 
 ## Before you start

@@ -1,5 +1,7 @@
 # Change the order
 
+[日本語](change-the-order.ja.md)
+
 Use this page to put the statuses or the tie-breakers in another order ([what each key does](how-it-works.md#status)).
 
 ## Before you start

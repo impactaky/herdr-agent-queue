@@ -1,5 +1,7 @@
 # How the order is decided
 
+[日本語](how-it-works.ja.md)
+
 herdr-agent-queue has two goals:
 
 - Show agents in the order you should look at them.
