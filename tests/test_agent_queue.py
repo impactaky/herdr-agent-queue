@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Host-free checks; never connects to a real Herdr socket."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("agent_queue", ROOT / "agent_queue.py")
+aq = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(aq)
+
+
+def agent(pane, status, seq, workspace="w1", tab="w1:t1"):
+    return {"pane_id": pane, "agent_status": status, "state_change_seq": seq,
+            "workspace_id": workspace, "tab_id": tab}
+
+
+class FakeHost:
+    """Answers the socket methods the plugin uses and records every call."""
+
+    def __init__(self, agents, tabs, spaces=("w1", "w2"), focused=None):
+        self.agents = agents
+        self.tabs = tabs                    # tab.list order, left to right
+        self.spaces = list(spaces)
+        self.tokens = {}
+        self.focused = focused
+        self.calls = []
+
+    def __call__(self, method, params=None):
+        params = params or {}
+        self.calls.append((method, params))
+        if method == "agent.list":
+            return {"agents": [dict(a) for a in self.agents]}
+        if method == "pane.list":
+            return {"panes": [dict(a, tokens=dict(self.tokens.get(a["pane_id"], {})))
+                              for a in self.agents]}
+        if method == "tab.list":
+            return {"tabs": [{"tab_id": t, "workspace_id": t.split(":")[0]} for t in self.tabs]}
+        if method == "workspace.list":
+            return {"workspaces": [{"workspace_id": w} for w in self.spaces]}
+        if method == "pane.current":
+            return {"pane": {"pane_id": self.focused}}
+        if method == "pane.report_metadata":
+            self.tokens.setdefault(params["pane_id"], {}).update(params["tokens"])
+            return {"type": "ok"}
+        if method == "agent.focus":
+            self.focused = params["target"]
+            for a in self.agents:            # focusing marks a done agent seen
+                if a["pane_id"] == params["target"] and a["agent_status"] == "done":
+                    a["agent_status"] = "idle"
+            return {"type": "ok"}
+        if method == "agent.view.set":
+            return {"type": "ok"}
+        raise AssertionError(f"unexpected method {method}")
+
+    def methods(self, name):
+        return [p for m, p in self.calls if m == name]
+
+
+class Env(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        env = {"HERDR_PLUGIN_STATE_DIR": self.dir.name,
+               "HERDR_PLUGIN_CONFIG_DIR": self.dir.name}
+        patcher = patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("HERDR_PANE_ID", None)
+        os.environ.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
+
+    def write_config(self, text):
+        Path(self.dir.name, "config.toml").write_text(text)
+
+    def run_with(self, host, *argv):
+        with patch.object(aq, "call", host):
+            return aq.main(list(argv))
+
+
+class ConfigTest(Env):
+    def test_defaults_without_file(self):
+        self.assertEqual(aq.load_config(), aq.DEFAULTS)
+
+    def test_rejects_bad_configs(self):
+        for text in (
+            'status_order = ["blocked", "done", "idle", "working"]',
+            'status_order = ["done", "blocked", "idle", "working", "unknown"]',
+            'then = ["nope"]',
+            'then = ["recent", "oldest"]',
+            'then = ["tab", "tab"]',
+            'colour = "red"',
+        ):
+            with self.subTest(text=text):
+                self.write_config(text)
+                with self.assertRaises(aq.ConfigError):
+                    aq.load_config()
+
+    def test_bad_config_exits_2_without_touching_herdr(self):
+        self.write_config('then = ["nope"]')
+        host = FakeHost([], [])
+        self.assertEqual(self.run_with(host), 2)
+        self.assertEqual(host.calls, [])
+
+    def test_status_groups_share_done_and_idle(self):
+        self.assertEqual(aq.status_groups(aq.DEFAULTS["status_order"]),
+                         {"blocked": 0, "done": 1, "idle": 1, "working": 2, "unknown": 3})
+        self.assertEqual(aq.status_groups(["working", "idle", "done", "blocked", "unknown"]),
+                         {"working": 0, "idle": 1, "done": 1, "blocked": 2, "unknown": 3})
+
+
+class ViewTest(Env):
+    def test_default_view_sort(self):
+        host = FakeHost([], [])
+        self.assertEqual(self.run_with(host), 0)
+        (view,) = host.methods("agent.view.set")
+        self.assertEqual(view["source"], "plugin:agent-queue")
+        self.assertEqual(view["sort"], [
+            {"field": {"token": "agent_queue_status"}, "order": "asc"},
+            {"field": "status", "order": "asc"},
+            {"field": "workspace_order", "order": "asc"},
+            {"field": {"token": "agent_queue_tab"}, "order": "asc"},
+            {"field": "state_change_seq", "order": "desc"},
+        ])
+
+    def test_idle_before_done_flips_status_and_then_is_configurable(self):
+        self.write_config('status_order = ["blocked", "idle", "done", "working", "unknown"]\n'
+                          'then = ["oldest"]')
+        sort = aq.view_sort(aq.load_config())
+        self.assertEqual(sort[1], {"field": "status", "order": "desc"})
+        self.assertEqual(sort[2:], [{"field": "state_change_seq", "order": "asc"}])
+
+
+AGENTS = [
+    agent("w1:p1", "working", 50),
+    agent("w1:p2", "idle", 40, tab="w1:t2"),
+    agent("w1:p3", "done", 30, tab="w1:t2"),
+    agent("w2:p4", "blocked", 10, workspace="w2", tab="w2:t9"),
+    agent("w1:p5", "unknown", 60),
+    agent("w1:p6", "done", 35),
+]
+TABS = ["w1:t2", "w1:t1", "w2:t9"]   # t2 was moved left of t1
+
+
+class QueueTest(Env):
+    def order(self, config=None):
+        live = {"spaces": {"w1": 0, "w2": 1}, "tabs": {t: i % 2 for i, t in enumerate(TABS)}}
+        live["tabs"]["w2:t9"] = 0
+        return [a["pane_id"] for a in aq.queue(AGENTS, live, config or aq.DEFAULTS)]
+
+    def test_default_queue(self):
+        # blocked; done (tab t2 first); idle; working; unknown last
+        self.assertEqual(self.order(),
+                         ["w2:p4", "w1:p3", "w1:p6", "w1:p2", "w1:p1", "w1:p5"])
+
+    def test_queue_matches_view_tokens(self):
+        """The Python order and the sort the sidebar applies to synced tokens agree."""
+        host = FakeHost([dict(a) for a in AGENTS], TABS)
+        self.assertEqual(self.run_with(host, "sync"), 0)
+        status_rank = {"blocked": 0, "done": 0, "idle": 1}  # name order inside a group
+        def view_key(a):
+            t = host.tokens[a["pane_id"]]
+            return (t["agent_queue_status"], status_rank.get(a["agent_status"], 0),
+                    {"w1": 0, "w2": 1}[a["workspace_id"]], t["agent_queue_tab"],
+                    -a["state_change_seq"])
+        expected = [a["pane_id"] for a in sorted(AGENTS, key=view_key)]
+        self.assertEqual(self.order(), expected)
+
+
+class SyncTest(Env):
+    def test_writes_tokens_once_through_socket(self):
+        host = FakeHost([dict(a) for a in AGENTS], TABS)
+        self.assertEqual(self.run_with(host, "sync"), 0)
+        self.assertEqual(host.tokens["w1:p3"],
+                         {"agent_queue_status": "0001", "agent_queue_tab": "0000"})
+        self.assertEqual(host.tokens["w1:p1"],
+                         {"agent_queue_status": "0002", "agent_queue_tab": "0001"})
+        self.assertEqual(host.tokens["w1:p5"]["agent_queue_status"], "0003")
+        written = len(host.methods("pane.report_metadata"))
+        self.assertEqual(written, len(AGENTS))
+        self.assertEqual(self.run_with(host, "sync"), 0)
+        self.assertEqual(len(host.methods("pane.report_metadata")), written)
+
+    def test_status_change_rewrites_only_that_pane(self):
+        host = FakeHost([dict(a) for a in AGENTS], TABS)
+        self.run_with(host, "sync")
+        before = len(host.methods("pane.report_metadata"))
+        host.agents[0]["agent_status"] = "blocked"
+        self.run_with(host, "sync")
+        new = host.methods("pane.report_metadata")[before:]
+        self.assertEqual([p["pane_id"] for p in new], ["w1:p1"])
+        self.assertEqual(new[0]["tokens"]["agent_queue_status"], "0000")
+
+
+class NavigateTest(Env):
+    def host(self, focused=None):
+        return FakeHost([dict(a) for a in AGENTS], TABS, focused=focused)
+
+    def test_top_focuses_first(self):
+        host = self.host(focused="w1:p1")
+        self.run_with(host, "top")
+        self.assertEqual(host.methods("agent.focus"), [{"target": "w2:p4"}])
+
+    def test_next_walks_a_steady_list_although_focus_marks_done_seen(self):
+        host = self.host(focused="w1:p1")
+        self.run_with(host, "top")
+        visited = [host.focused]
+        for _ in range(6):
+            self.run_with(host, "next")
+            visited.append(host.focused)
+        self.assertEqual(visited, ["w2:p4", "w1:p3", "w1:p6", "w1:p2", "w1:p1", "w1:p5", "w2:p4"])
+
+    def test_prev_wraps_and_fresh_order_when_focus_moved_elsewhere(self):
+        host = self.host(focused="w1:p1")
+        self.run_with(host, "top")              # saved focus w2:p4
+        host.focused = "w1:p2"                  # user clicked somewhere else
+        self.run_with(host, "prev")
+        self.assertEqual(host.focused, "w1:p6")
+        host = self.host(focused="w2:p4")
+        self.run_with(host, "prev")             # first in queue wraps to last
+        self.assertEqual(host.focused, "w1:p5")
+
+    def test_non_agent_focus_starts_at_either_end(self):
+        host = self.host(focused="w1:shell")
+        self.run_with(host, "next")
+        self.assertEqual(host.focused, "w2:p4")
+        host = self.host(focused="w1:shell")
+        self.run_with(host, "prev")
+        self.assertEqual(host.focused, "w1:p5")
+
+    def test_action_context_names_the_current_pane(self):
+        host = self.host(focused="w1:shell")
+        context = json.dumps({"focused_pane_id": "w1:p3"})
+        with patch.dict(os.environ, {"HERDR_PLUGIN_CONTEXT_JSON": context}):
+            self.run_with(host, "next")
+        self.assertEqual(host.focused, "w1:p6")
+        self.assertEqual(host.methods("pane.current"), [])
+
+    def test_no_agents_is_a_no_op(self):
+        host = FakeHost([], [], focused="x")
+        self.assertEqual(self.run_with(host, "top"), 0)
+        self.assertEqual(host.methods("agent.focus"), [])
+
+
+class ManifestTest(unittest.TestCase):
+    def test_manifest(self):
+        manifest = tomllib.loads((ROOT / "herdr-plugin.toml").read_text())
+        self.assertEqual(manifest["id"], "agent-queue")
+        self.assertEqual({a["id"] for a in manifest["actions"]},
+                         {"top", "next", "prev", "apply"})
+        self.assertIn("pane.agent_status_changed", {e["on"] for e in manifest["events"]})
+        self.assertFalse({"build", "hooks"} & manifest.keys())
+        for entry in manifest["startup"] + manifest["events"] + manifest["actions"]:
+            self.assertEqual(entry["command"][:2], ["python3", "agent_queue.py"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,67 @@
+id = "agent-queue"
+name = "Agent queue"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Order the Agents sidebar as a queue of what to look at next (blocked, done, idle, working, unknown, then space and tab position), and jump through it."
+platforms = ["linux"]
+
+# The view is lost when the server exits, so install it on every start.
+[[startup]]
+command = ["python3", "agent_queue.py"]
+
+# Keep the status-group and tab-position tokens current.
+[[events]]
+on = "pane.agent_status_changed"
+command = ["python3", "agent_queue.py", "sync"]
+
+[[events]]
+on = "pane.agent_detected"
+command = ["python3", "agent_queue.py", "sync"]
+
+[[events]]
+on = "pane.created"
+command = ["python3", "agent_queue.py", "sync"]
+
+[[events]]
+on = "pane.moved"
+command = ["python3", "agent_queue.py", "sync"]
+
+[[events]]
+on = "tab.created"
+command = ["python3", "agent_queue.py", "sync"]
+
+[[events]]
+on = "tab.moved"
+command = ["python3", "agent_queue.py", "sync"]
+
+[[events]]
+on = "tab.closed"
+command = ["python3", "agent_queue.py", "sync"]
+
+[[actions]]
+id = "top"
+title = "Focus the top agent"
+description = "Focus the first agent in the queue"
+contexts = ["pane"]
+command = ["python3", "agent_queue.py", "top"]
+
+[[actions]]
+id = "next"
+title = "Focus the next agent"
+description = "Focus the agent after the current one in the queue"
+contexts = ["pane"]
+command = ["python3", "agent_queue.py", "next"]
+
+[[actions]]
+id = "prev"
+title = "Focus the previous agent"
+description = "Focus the agent before the current one in the queue"
+contexts = ["pane"]
+command = ["python3", "agent_queue.py", "prev"]
+
+[[actions]]
+id = "apply"
+title = "Agent queue: apply config"
+description = "Reinstall the queue order, for example after editing config.toml"
+contexts = ["global"]
+command = ["python3", "agent_queue.py"]

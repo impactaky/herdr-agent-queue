@@ -1,0 +1,7 @@
+# Copy to $HERDR_PLUGIN_CONFIG_DIR/config.toml. These are the defaults.
+
+# Each of the five statuses once. done and idle must stay next to each other.
+status_order = ["blocked", "done", "idle", "working", "unknown"]
+
+# Tie-breakers after the status, in priority order: workspace, tab, recent, oldest.
+then = ["workspace", "tab", "recent"]
