@@ -54,7 +54,30 @@ command = "agent-queue.prev"
 | `top` | 先頭の agent に focus します。押し続けると待ち行列を順に片付けられます。開いた done の agent は idle になって下へ移るからです |
 | `next` / `prev` | 今の agent の次・前の agent に focus します。端まで行くと反対の端に戻ります |
 
+| `snooze` | focus している agent を脇へ置き、新しい先頭に focus します。snooze 中の agent で実行すると snooze を解きます |
+
 done の agent に focus するとその agent は idle になり、並びの下へ移ります。`next` を押すたびに並べ直すと、agent を飛ばしたり同じ agent を 2 回出したりします。そこで、focus が直前の `top`/`next`/`prev` で移した先にある間は、その時の並びを使い続けます。ほかの場所に focus したら、次に押したときに並べ直します。
+
+## snooze
+
+agent があなたの対応を待っているのに今は手を付けられない、というときに使います。人の返事待ちや、今は時間が取れない場合です。agent は並びの最後、ほかのどの agent よりも下に移り、次のどちらかが起きるまでそこにいます。
+
+- `snooze_minutes`（既定 30 分）が経つ
+- agent の状況が変わる。終わった、質問してきた、新しい仕事が来た、別のターンが完了した、などです。見たことで done から idle に変わるのは含みません
+
+つまり snooze した agent は、新しく見るものができたら自分で戻ってきます。
+
+いつ戻るかを表示したいときは、サイドバーの行に `$agent_queue_snoozed` トークンを足します。snooze 中だけ値が入ります（例: `z 14:35`）。
+
+```toml
+[ui.sidebar.agents]
+rows = [
+  ["state_icon", "tab", { token = "$agent_queue_snoozed", fg = "#7a716a" }],
+  ["workspace"],
+]
+```
+
+snooze の状態は plugin の state ディレクトリに保存されるので、herdr を再起動しても残ります。
 
 ## 設定
 
@@ -70,14 +93,21 @@ status_order = ["blocked", "done", "idle", "working", "unknown"]
 #   recent     状態が変わった新しい順
 #   oldest     状態が変わった古い順
 then = ["workspace", "tab", "recent"]
+
+# snooze で脇へ置く時間（分、1〜1440）
+snooze_minutes = 30
+
+# $agent_queue_snoozed の表示。戻る時刻を strftime の書式で書く
+snooze_label = "z %H:%M"
 ```
 
 変更を反映するには、`apply` 操作（`herdr plugin action invoke agent-queue.apply`）を実行するか、herdr を再起動してください。plugin を無効にしてから有効に戻しても startup は走りません。ファイルの内容が不正な場合は、エラーをログに出して何も変えません。
 
 ## 仕組み
 
-Herdr の `agent.view.set` は、組み込みのフィールドと pane のトークンで並べ替えられます。並べ替えに使う値のうち 2 つは組み込みにないので、plugin がトークン（source `agent-queue`）として持ち、pane と tab のイベントのたびに更新します。
+Herdr の `agent.view.set` は、組み込みのフィールドと pane のトークンで並べ替えられます。並べ替えに使う値のうち 3 つは組み込みにないので、plugin がトークン（source `agent-queue`）として持ち、pane と tab のイベントのたびに更新します。
 
+- `agent_queue_snooze`: snooze 中は `1`、それ以外は `0` です。最初に並べ替えます。期限が来ると裏のプロセスが起きて sync します。ほかの sync のたびにも、期限が切れていないかを確かめます。
 - `agent_queue_status`: status のグループの順位です。組み込みの `status` は名前順にしか並ばないので、好きな順序を表せません。done と idle は同じグループにしています。サイドバーは「見たかどうか」をクライアントごとに持つからです。グループの中は組み込みの `status` で並べるので、done と idle の分かれ方はクライアントごとに正しく出ます。
 - `agent_queue_tab`: space の中での tab の位置です。組み込みの `tab_order` は作成時に決まった tab 番号を使うので、tab を動かしても並びが変わりません。
 

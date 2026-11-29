@@ -5,12 +5,17 @@ Commands:
   (none)  install the sort through agent.view.set, then sync tokens.
           Run at startup (the view is lost when the server exits) and by
           the apply action after config.toml changes.
-  sync    write the two tokens the view sorts on to every pane.
+  sync    write the tokens the view sorts on to every pane.
   top     focus the first agent in the queue.
   next    focus the agent after the current one (wraps around).
   prev    focus the agent before the current one (wraps around).
+  snooze  move the focused agent to the end of the queue for snooze_minutes,
+          or until its state changes; then focus the new top. Run it on a
+          snoozed agent to wake it.
+  wake T  wait until epoch second T, then sync (spawned by snooze).
 
-Two values the view needs are not built in, so they are kept as pane tokens:
+The values the view needs that are not built in are kept as pane tokens:
+  agent_queue_snooze  "1" while snoozed, else "0". Sorted first.
   agent_queue_status  rank of the status group. done and idle share a group;
                       within it the built-in status field decides, because the
                       sidebar's done/idle is tracked per client (done = finished
@@ -18,25 +23,33 @@ Two values the view needs are not built in, so they are kept as pane tokens:
   agent_queue_tab     left-to-right tab position in its space. The built-in
                       tab_order uses the tab number fixed at creation, so it
                       would not follow a moved tab.
+A fourth token, agent_queue_snoozed, holds a label such as "z 14:35" while
+snoozed and is cleared otherwise, for display in [ui.sidebar.agents].rows.
 
 agent.list ignores the view, so top/next/prev rebuild the same order from
-live data using the same KEYS table that produces the view's sort.
+live data using the same table that produces the view's sort.
 """
 import fcntl
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 SOURCE = "agent-queue"
+SNOOZE_TOKEN = "agent_queue_snooze"
+LABEL_TOKEN = "agent_queue_snoozed"
 STATUS_TOKEN = "agent_queue_status"
 TAB_TOKEN = "agent_queue_tab"
 STATUSES = ("blocked", "done", "idle", "working", "unknown")
 DEFAULTS = {
     "status_order": ["blocked", "done", "idle", "working", "unknown"],
     "then": ["workspace", "tab", "recent"],
+    "snooze_minutes": 30,
+    "snooze_label": "z %H:%M",
 }
 
 
@@ -86,6 +99,12 @@ def load_config(path: str | None = None) -> dict:
         raise ConfigError(f"then accepts distinct values from {sorted(KEYS)}, got {then}")
     if "recent" in then and "oldest" in then:
         raise ConfigError("then cannot hold both recent and oldest")
+
+    minutes = config["snooze_minutes"]
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 < minutes <= 1440:
+        raise ConfigError("snooze_minutes must be a number of minutes from 1 to 1440")
+    if not isinstance(config["snooze_label"], str):
+        raise ConfigError("snooze_label must be a strftime string")
     return config
 
 
@@ -98,6 +117,10 @@ def status_groups(order: list) -> dict:
             rank += 1
         groups[status] = rank
     return groups
+
+
+def group_of(status: str | None, groups: dict) -> int:
+    return groups.get(status or "unknown", groups["unknown"])
 
 
 # --- the one sort definition --------------------------------------------------
@@ -126,8 +149,10 @@ def sort_plan(config: dict) -> list:
     order = config["status_order"]
     done_first = order.index("done") < order.index("idle")
     plan = [
+        ({"field": {"token": SNOOZE_TOKEN}, "order": "asc"},
+         lambda agent, live: agent["pane_id"] in live["snoozed"], False),
         ({"field": {"token": STATUS_TOKEN}, "order": "asc"},
-         lambda agent, live: groups.get(agent.get("agent_status"), groups["unknown"]), False),
+         lambda agent, live: group_of(agent.get("agent_status"), groups), False),
         # Built-in status sorts by name: done before idle when asc.
         ({"field": "status", "order": "asc" if done_first else "desc"},
          lambda agent, live: (agent.get("agent_status") == "idle") == done_first, False),
@@ -148,6 +173,60 @@ def queue(agents: list, live: dict, config: dict) -> list:
     return agents
 
 
+# --- plugin state -------------------------------------------------------------
+
+def state_path(name: str) -> str:
+    state_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR") or tempfile.gettempdir()
+    return os.path.join(state_dir, name)
+
+
+def lock(name: str):
+    """Open a file in the plugin state dir and hold an exclusive lock on it."""
+    handle = open(state_path(name), "a+")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def read_json(handle) -> dict:
+    handle.seek(0)
+    try:
+        value = json.loads(handle.read() or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def write_json(handle, value: dict) -> None:
+    handle.seek(0)
+    handle.truncate()
+    handle.write(json.dumps(value))
+    handle.flush()
+
+
+def snapshot(agent: dict, groups: dict) -> dict:
+    """What must stay the same for a snooze to hold."""
+    return {"group": group_of(agent.get("agent_status"), groups),
+            "completion_seq": agent.get("completion_seq")}
+
+
+def active_snoozes(agents: list, groups: dict, now: float) -> dict:
+    """Return {pane_id: until} still in force, dropping expired or changed ones.
+
+    A snooze ends at its time, or as soon as the agent moves to another
+    status group (it finished, asked something, or got new work) or reports
+    another completion. done -> idle from viewing it does not count.
+    """
+    by_pane = {agent["pane_id"]: agent for agent in agents}
+    with lock("snooze.json") as handle:
+        saved = read_json(handle)
+        keep = {pane: entry for pane, entry in saved.items()
+                if pane in by_pane and entry.get("until", 0) > now
+                and entry.get("at") == snapshot(by_pane[pane], groups)}
+        if keep != saved:
+            write_json(handle, keep)
+    return {pane: entry["until"] for pane, entry in keep.items()}
+
+
 # --- live state ---------------------------------------------------------------
 
 def tab_positions() -> dict:
@@ -160,17 +239,12 @@ def tab_positions() -> dict:
     return positions
 
 
-def live_state() -> dict:
+def live_state(agents: list, config: dict) -> dict:
     spaces = call("workspace.list")["workspaces"]
+    groups = status_groups(config["status_order"])
     return {"spaces": {s["workspace_id"]: i for i, s in enumerate(spaces)},
-            "tabs": tab_positions()}
-
-
-def lock(name: str):
-    state_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR") or tempfile.gettempdir()
-    handle = open(os.path.join(state_dir, name), "a+")
-    fcntl.flock(handle, fcntl.LOCK_EX)
-    return handle
+            "tabs": tab_positions(),
+            "snoozed": active_snoozes(agents, groups, time.time())}
 
 
 # --- commands -----------------------------------------------------------------
@@ -184,12 +258,16 @@ def sync(config: dict) -> int:
 def _sync(config: dict) -> int:
     groups = status_groups(config["status_order"])
     positions = tab_positions()
+    snoozed = active_snoozes(call("agent.list")["agents"], groups, time.time())
     ok = True
     for pane in call("pane.list")["panes"]:
         if pane["tab_id"] not in positions:
             continue
-        status = pane.get("agent_status") or "unknown"
-        want = {STATUS_TOKEN: _rank(groups.get(status, groups["unknown"])),
+        until = snoozed.get(pane["pane_id"])
+        want = {SNOOZE_TOKEN: "1" if until else "0",
+                LABEL_TOKEN: (time.strftime(config["snooze_label"], time.localtime(until))
+                              if until else None),
+                STATUS_TOKEN: _rank(group_of(pane.get("agent_status"), groups)),
                 TAB_TOKEN: _rank(positions[pane["tab_id"]])}
         have = pane.get("tokens") or {}
         if all(have.get(k) == v for k, v in want.items()):
@@ -234,34 +312,59 @@ def navigate(config: dict, command: str) -> int:
     next/prev walking a steady list, the order shown at the previous step is
     reused while the focus is still where that step put it.
     """
-    with lock("navigate.json") as state:
-        return _navigate(config, command, state)
+    with lock("navigate.json") as handle:
+        saved = read_json(handle)
+        agents = call("agent.list")["agents"]
+        alive = {agent["pane_id"] for agent in agents}
+        current = current_pane()
+        if command != "top" and saved.get("focused") == current and current in alive:
+            order = [pane for pane in saved.get("order", []) if pane in alive]
+        else:
+            order = [a["pane_id"] for a in queue(agents, live_state(agents, config), config)]
 
-
-def _navigate(config: dict, command: str, state) -> int:
-    state.seek(0)
-    try:
-        saved = json.loads(state.read() or "{}")
-    except json.JSONDecodeError:
-        saved = {}
-
-    agents = call("agent.list")["agents"]
-    alive = {agent["pane_id"] for agent in agents}
-    current = current_pane()
-    if command != "top" and saved.get("focused") == current and current in alive:
-        order = [pane for pane in saved.get("order", []) if pane in alive]
-    else:
-        order = [agent["pane_id"] for agent in queue(agents, live_state(), config)]
-
-    target = step(order, None if command == "top" else current,
-                  {"top": 0, "next": 1, "prev": -1}[command])
-    if target is None:
-        return 0
-    call("agent.focus", {"target": target})
-    state.seek(0)
-    state.truncate()
-    state.write(json.dumps({"order": order, "focused": target}))
+        target = step(order, None if command == "top" else current,
+                      {"top": 0, "next": 1, "prev": -1}[command])
+        if target is None:
+            return 0
+        call("agent.focus", {"target": target})
+        write_json(handle, {"order": order, "focused": target})
     return 0
+
+
+def spawn_wake(until: float) -> None:
+    """Re-sync when the snooze ends, so the agent comes back without an event."""
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake", str(int(until) + 1)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def snooze(config: dict) -> int:
+    pane = current_pane()
+    agents = {agent["pane_id"]: agent for agent in call("agent.list")["agents"]}
+    if pane not in agents:
+        print("agent-queue: the focused pane has no agent to snooze", file=sys.stderr)
+        return 1
+    groups = status_groups(config["status_order"])
+    with lock("snooze.json") as handle:
+        saved = read_json(handle)
+        waking = pane in saved and saved[pane].get("until", 0) > time.time()
+        if waking:
+            del saved[pane]
+        else:
+            until = time.time() + config["snooze_minutes"] * 60
+            saved[pane] = {"until": until, "at": snapshot(agents[pane], groups)}
+        write_json(handle, saved)
+    if not waking:
+        spawn_wake(until)
+    result = sync(config)
+    if not waking:
+        navigate(config, "top")
+    return result
+
+
+def wake(config: dict, at: str) -> int:
+    time.sleep(max(0.0, float(at) - time.time()))
+    return sync(config)
 
 
 def main(argv: list) -> int:
@@ -274,8 +377,12 @@ def main(argv: list) -> int:
         return navigate(config, argv[0])
     if argv == ["sync"]:
         return sync(config)
+    if argv == ["snooze"]:
+        return snooze(config)
+    if len(argv) == 2 and argv[0] == "wake":
+        return wake(config, argv[1])
     if argv:
-        print("usage: agent_queue.py [sync|top|next|prev]", file=sys.stderr)
+        print("usage: agent_queue.py [sync|top|next|prev|snooze|wake EPOCH]", file=sys.stderr)
         return 2
     call("agent.view.set", {"source": "plugin:" + SOURCE, "label": "queue",
                             "sort": view_sort(config)})

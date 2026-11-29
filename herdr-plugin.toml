@@ -2,7 +2,7 @@ id = "agent-queue"
 name = "Agent queue"
 version = "0.1.0"
 min_herdr_version = "0.9.5"
-description = "Order the Agents sidebar as a queue of what to look at next (blocked, done, idle, working, unknown, then space and tab position), and jump through it."
+description = "Order the Agents sidebar as a queue of what to look at next (blocked, done, idle, working, unknown, then space and tab position), jump through it, and snooze agents you cannot act on yet."
 platforms = ["linux"]
 
 # The view is lost when the server exits, so install it on every start.
@@ -65,3 +65,10 @@ title = "Agent queue: apply config"
 description = "Reinstall the queue order, for example after editing config.toml"
 contexts = ["global"]
 command = ["python3", "agent_queue.py"]
+
+[[actions]]
+id = "snooze"
+title = "Snooze this agent"
+description = "Move the focused agent to the end of the queue until it changes state or snooze_minutes pass, then focus the new top. Run again to wake it."
+contexts = ["pane"]
+command = ["python3", "agent_queue.py", "snooze"]

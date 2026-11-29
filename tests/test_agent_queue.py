@@ -122,6 +122,7 @@ class ViewTest(Env):
         (view,) = host.methods("agent.view.set")
         self.assertEqual(view["source"], "plugin:agent-queue")
         self.assertEqual(view["sort"], [
+            {"field": {"token": "agent_queue_snooze"}, "order": "asc"},
             {"field": {"token": "agent_queue_status"}, "order": "asc"},
             {"field": "status", "order": "asc"},
             {"field": "workspace_order", "order": "asc"},
@@ -133,8 +134,8 @@ class ViewTest(Env):
         self.write_config('status_order = ["blocked", "idle", "done", "working", "unknown"]\n'
                           'then = ["oldest"]')
         sort = aq.view_sort(aq.load_config())
-        self.assertEqual(sort[1], {"field": "status", "order": "desc"})
-        self.assertEqual(sort[2:], [{"field": "state_change_seq", "order": "asc"}])
+        self.assertEqual(sort[2], {"field": "status", "order": "desc"})
+        self.assertEqual(sort[3:], [{"field": "state_change_seq", "order": "asc"}])
 
 
 AGENTS = [
@@ -150,7 +151,8 @@ TABS = ["w1:t2", "w1:t1", "w2:t9"]   # t2 was moved left of t1
 
 class QueueTest(Env):
     def order(self, config=None):
-        live = {"spaces": {"w1": 0, "w2": 1}, "tabs": {t: i % 2 for i, t in enumerate(TABS)}}
+        live = {"spaces": {"w1": 0, "w2": 1}, "tabs": {t: i % 2 for i, t in enumerate(TABS)},
+                "snoozed": {}}
         live["tabs"]["w2:t9"] = 0
         return [a["pane_id"] for a in aq.queue(AGENTS, live, config or aq.DEFAULTS)]
 
@@ -166,7 +168,7 @@ class QueueTest(Env):
         status_rank = {"blocked": 0, "done": 0, "idle": 1}  # name order inside a group
         def view_key(a):
             t = host.tokens[a["pane_id"]]
-            return (t["agent_queue_status"], status_rank.get(a["agent_status"], 0),
+            return (t["agent_queue_snooze"], t["agent_queue_status"], status_rank.get(a["agent_status"], 0),
                     {"w1": 0, "w2": 1}[a["workspace_id"]], t["agent_queue_tab"],
                     -a["state_change_seq"])
         expected = [a["pane_id"] for a in sorted(AGENTS, key=view_key)]
@@ -178,9 +180,10 @@ class SyncTest(Env):
         host = FakeHost([dict(a) for a in AGENTS], TABS)
         self.assertEqual(self.run_with(host, "sync"), 0)
         self.assertEqual(host.tokens["w1:p3"],
-                         {"agent_queue_status": "0001", "agent_queue_tab": "0000"})
-        self.assertEqual(host.tokens["w1:p1"],
-                         {"agent_queue_status": "0002", "agent_queue_tab": "0001"})
+                         {"agent_queue_snooze": "0", "agent_queue_snoozed": None,
+                          "agent_queue_status": "0001", "agent_queue_tab": "0000"})
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_status"], "0002")
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_tab"], "0001")
         self.assertEqual(host.tokens["w1:p5"]["agent_queue_status"], "0003")
         written = len(host.methods("pane.report_metadata"))
         self.assertEqual(written, len(AGENTS))
@@ -248,12 +251,85 @@ class NavigateTest(Env):
         self.assertEqual(host.methods("agent.focus"), [])
 
 
+class SnoozeTest(Env):
+    def setUp(self):
+        super().setUp()
+        self.now = 1_000_000.0
+        patcher = patch.object(aq.time, "time", lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.spawned = []
+        patcher = patch.object(aq, "spawn_wake", self.spawned.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.host = FakeHost([dict(a) for a in AGENTS], TABS, focused="w2:p4")
+
+    def snooze(self, pane):
+        self.host.focused = pane
+        return self.run_with(self.host, "snooze")
+
+    def order(self):
+        agents = self.host("agent.list")["agents"]
+        with patch.object(aq, "call", self.host):
+            live = aq.live_state(agents, aq.DEFAULTS)
+        return [a["pane_id"] for a in aq.queue(agents, live, aq.DEFAULTS)]
+
+    def test_snooze_moves_to_end_marks_tokens_and_focuses_new_top(self):
+        self.assertEqual(self.snooze("w2:p4"), 0)
+        # The new top was w1:p3; focusing it turned it idle.
+        self.assertEqual(self.host.focused, "w1:p3")
+        self.assertEqual(self.order(), ["w1:p6", "w1:p2", "w1:p3", "w1:p1", "w1:p5", "w2:p4"])
+        self.assertEqual(self.host.tokens["w2:p4"]["agent_queue_snooze"], "1")
+        self.assertRegex(self.host.tokens["w2:p4"]["agent_queue_snoozed"], r"^z \d\d:\d\d$")
+        self.assertEqual(self.spawned, [self.now + 1800])
+
+    def test_snooze_again_wakes_and_stays(self):
+        self.snooze("w2:p4")
+        self.assertEqual(self.snooze("w2:p4"), 0)
+        self.assertEqual(self.host.focused, "w2:p4")
+        self.assertEqual(self.host.tokens["w2:p4"]["agent_queue_snooze"], "0")
+        self.assertIsNone(self.host.tokens["w2:p4"]["agent_queue_snoozed"])
+        self.assertEqual(self.order()[0], "w2:p4")
+
+    def test_snooze_ends_after_its_time(self):
+        self.snooze("w2:p4")
+        self.now += 1799
+        self.assertEqual(self.order()[-1], "w2:p4")
+        self.now += 2
+        self.run_with(self.host, "sync")
+        self.assertEqual(self.order()[0], "w2:p4")
+        self.assertEqual(self.host.tokens["w2:p4"]["agent_queue_snooze"], "0")
+
+    def test_snooze_ends_when_the_agent_changes_state(self):
+        self.snooze("w1:p1")                  # working, snoozed
+        self.assertEqual(self.order()[-1], "w1:p1")
+        self.host.agents[0]["agent_status"] = "done"
+        self.host.agents[0]["completion_seq"] = 99
+        self.run_with(self.host, "sync")
+        self.assertNotEqual(self.order()[-1], "w1:p1")
+        self.assertEqual(self.host.tokens["w1:p1"]["agent_queue_snooze"], "0")
+
+    def test_viewing_done_to_idle_keeps_the_snooze(self):
+        self.snooze("w1:p3")                  # done
+        self.host.agents[2]["agent_status"] = "idle"
+        self.assertEqual(self.order()[-1], "w1:p3")
+
+    def test_minutes_from_config_and_non_agent_refused(self):
+        self.write_config("snooze_minutes = 5")
+        self.snooze("w2:p4")
+        self.assertEqual(self.spawned, [self.now + 300])
+        self.assertEqual(self.snooze("w1:shell"), 1)
+        self.write_config("snooze_minutes = 0")
+        with self.assertRaises(aq.ConfigError):
+            aq.load_config()
+
+
 class ManifestTest(unittest.TestCase):
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / "herdr-plugin.toml").read_text())
         self.assertEqual(manifest["id"], "agent-queue")
         self.assertEqual({a["id"] for a in manifest["actions"]},
-                         {"top", "next", "prev", "apply"})
+                         {"top", "next", "prev", "apply", "snooze"})
         self.assertIn("pane.agent_status_changed", {e["on"] for e in manifest["events"]})
         self.assertFalse({"build", "hooks"} & manifest.keys())
         for entry in manifest["startup"] + manifest["events"] + manifest["actions"]:

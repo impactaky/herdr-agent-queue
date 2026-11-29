@@ -5,3 +5,9 @@ status_order = ["blocked", "done", "idle", "working", "unknown"]
 
 # Tie-breakers after the status, in priority order: workspace, tab, recent, oldest.
 then = ["workspace", "tab", "recent"]
+
+# How long snooze puts an agent aside, in minutes (1 to 1440).
+snooze_minutes = 30
+
+# The $agent_queue_snoozed label, as a strftime string of the wake time.
+snooze_label = "z %H:%M"
