@@ -13,7 +13,7 @@ flowchart LR
 
 ## How it works
 
-1. **Status first, everything else breaks ties.** The status decides the group. Ties break by space, then by the tab's current position, then by the newest change.
+1. **Status first, everything else breaks ties.** Apart from snoozed agents, which always go last, the status decides the group. Ties break by space, then by the tab's current position, then by the newest change.
 2. **Viewing an agent moves it.** Opening a done agent turns it idle, so it drops below the unread ones.
 3. **Snooze moves an agent aside until something changes.** It comes back after 30 minutes, or sooner when the agent has something new.
 4. **Next and prev walk a steady list.** The queue can reorder as you look, but your walk through it keeps its order.
