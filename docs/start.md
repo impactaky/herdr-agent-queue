@@ -25,8 +25,15 @@ Use this page to install the plugin and get the queue in your sidebar ([why this
    type = "plugin_action"
    command = "agent-queue.top"
    ```
-4. Load the new key:
+4. Bind the dismiss key so you can mark a result you have handled:
+   ```toml
+   [[keys.command]]
+   key = "prefix+d"
+   type = "plugin_action"
+   command = "agent-queue.dismiss"
+   ```
+5. Load the new keys:
    ```sh
    herdr server reload-config
    ```
-5. Check: the Agents sidebar shows blocked agents first, then done, then idle. Press the key, and the focus moves to the agent at the top.
+6. Check: the Agents sidebar shows blocked agents first, then pending done and idle agents, then dismissed ones. Press the top key, and the focus moves to the agent at the top. Opening a done agent leaves it pending above dismissed agents; pressing the dismiss key moves it to the dismissed group.

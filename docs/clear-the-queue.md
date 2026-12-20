@@ -8,10 +8,30 @@ Use this page to go through the agents that need you, one after another ([why th
 
 - [The plugin is installed and top is bound](start.md).
 
+## Bind the dismiss key
+
+Add the dismiss key to `config.toml`:
+```toml
+[[keys.command]]
+key = "prefix+d"
+type = "plugin_action"
+command = "agent-queue.dismiss"
+```
+Load it:
+```sh
+herdr server reload-config
+```
+
 ## Take the top agent, again and again
 
 1. Press the top key. The focus moves to the first agent.
-2. Answer it or read its result, then press the top key again. You are done when the top agent is one you have already handled.
+2. Reply, dismiss, or snooze it:
+   - Reply to it (send a prompt): it becomes working and leaves the top.
+   - Dismiss it: press the dismiss key. It moves to the dismissed group, and the focus moves to the new top.
+   - Put it aside: press the snooze key. It moves to the end, and the focus moves to the new top.
+3. Press the top key again. You are done when the top agent is one you have already handled.
+
+Opening an agent alone does not move it down. Reply or dismiss it before moving on.
 
 ## Step through the list
 

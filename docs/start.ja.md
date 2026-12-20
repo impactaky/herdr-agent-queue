@@ -31,10 +31,19 @@
    command = "agent-queue.top"
    ```
 
-4. キー設定を読み込みます。
+4. 対応済みにする dismiss キーを追加します。
+
+   ```toml
+   [[keys.command]]
+   key = "prefix+d"
+   type = "plugin_action"
+   command = "agent-queue.dismiss"
+   ```
+
+5. キー設定を読み込みます。
 
    ```sh
    herdr server reload-config
    ```
 
-5. Agents サイドバーで blocked、done、idle の順に並ぶことを確認します。top キーを押すと先頭のエージェントにフォーカスが移ります。
+6. Agents サイドバーで blocked、未処理の done と idle、片付け済みの順に並ぶことを確認します。top キーを押すと先頭のエージェントにフォーカスが移ります。done のエージェントを開いても未処理のまま片付け済みより上に残り、dismiss キーを押すと片付け済みに移ります。
