@@ -2,9 +2,14 @@
 """Order the Herdr Agents sidebar as a queue of what to look at next.
 
 Commands:
+  startup install the sort through agent.view.set, then sync tokens, and
+          treat idle agents as already dismissed (handled). Run at every
+          Herdr start, so a server restart does not bring read agents back
+          as pending.
   (none)  install the sort through agent.view.set, then sync tokens.
-          Run at startup (the view is lost when the server exits) and by
-          the apply action after config.toml changes.
+          Run by the apply action after config.toml changes. On the very
+          first run, when dismissed.json does not exist yet, this also
+          treats idle agents as dismissed; later runs do not.
   sync    write the tokens the view sorts on to every pane.
   top     focus the first agent in the queue.
   next    focus the agent after the current one (wraps around).
@@ -12,7 +17,14 @@ Commands:
   snooze  move the focused agent to the end of the queue for snooze_minutes,
           or until its state changes; then focus the new top. Run it on a
           snoozed agent to wake it.
+  dismiss mark the focused agent dismissed (handled) and focus the new top.
+          Run it on a dismissed agent to make it pending again.
   wake T  wait until epoch second T, then sync (spawned by snooze).
+
+An agent is pending when its status is done or idle, it has a
+completion_seq, and dismissed.json does not record that same completion_seq.
+A new completed turn advances completion_seq, so the agent becomes pending
+again on its own.
 
 The values the view needs that are not built in are kept as pane tokens:
   agent_queue_snooze  "1" while snoozed, else "0". Sorted first.
@@ -20,11 +32,18 @@ The values the view needs that are not built in are kept as pane tokens:
                       within it the built-in status field decides, because the
                       sidebar's done/idle is tracked per client (done = finished
                       and not yet viewed, idle = finished and viewed).
+  agent_queue_pending "0" while pending, else "1". Sorted after the status
+                      group and before the built-in status, so pending agents
+                      stay above dismissed ones; within each, done still comes
+                      before idle.
   agent_queue_tab     left-to-right tab position in its space. The built-in
                       tab_order uses the tab number fixed at creation, so it
                       would not follow a moved tab.
-A fourth token, agent_queue_snoozed, holds a label such as "z 14:35" while
+Another token, agent_queue_snoozed, holds a label such as "z 14:35" while
 snoozed and is cleared otherwise, for display in [ui.sidebar.agents].rows.
+
+Dismissed agents are recorded as {pane_id: completion_seq} in
+dismissed.json in the plugin state directory.
 
 agent.list ignores the view, so top/next/prev rebuild the same order from
 live data using the same table that produces the view's sort.
@@ -43,7 +62,9 @@ SOURCE = "agent-queue"
 SNOOZE_TOKEN = "agent_queue_snooze"
 LABEL_TOKEN = "agent_queue_snoozed"
 STATUS_TOKEN = "agent_queue_status"
+PENDING_TOKEN = "agent_queue_pending"
 TAB_TOKEN = "agent_queue_tab"
+DISMISSED_FILE = "dismissed.json"
 STATUSES = ("blocked", "done", "idle", "working", "unknown")
 DEFAULTS = {
     "status_order": ["blocked", "done", "idle", "working", "unknown"],
@@ -153,6 +174,8 @@ def sort_plan(config: dict) -> list:
          lambda agent, live: agent["pane_id"] in live["snoozed"], False),
         ({"field": {"token": STATUS_TOKEN}, "order": "asc"},
          lambda agent, live: group_of(agent.get("agent_status"), groups), False),
+        ({"field": {"token": PENDING_TOKEN}, "order": "asc"},
+         lambda agent, live: not is_pending(agent, live["dismissed"]), False),
         # Built-in status sorts by name: done before idle when asc.
         ({"field": "status", "order": "asc" if done_first else "desc"},
          lambda agent, live: (agent.get("agent_status") == "idle") == done_first, False),
@@ -203,6 +226,13 @@ def write_json(handle, value: dict) -> None:
     handle.flush()
 
 
+def is_pending(agent: dict, dismissed: dict) -> bool:
+    """Finished (done/idle) and not dismissed for this completion."""
+    seq = agent.get("completion_seq")
+    return (agent.get("agent_status") in ("done", "idle") and seq is not None
+            and dismissed.get(agent["pane_id"]) != seq)
+
+
 def snapshot(agent: dict, groups: dict) -> dict:
     """What must stay the same for a snooze to hold."""
     return {"group": group_of(agent.get("agent_status"), groups),
@@ -227,6 +257,29 @@ def active_snoozes(agents: list, groups: dict, now: float) -> dict:
     return {pane: entry["until"] for pane, entry in keep.items()}
 
 
+def dismissed_records(agents: list, initialize: bool = False) -> dict:
+    """Return {pane_id: completion_seq} dismissed, dropping gone panes.
+
+    When initialize is true (startup), or when dismissed.json does not exist
+    yet (the first run after installing 0.2.0), idle agents with a
+    completion_seq are recorded as dismissed. Done agents stay pending.
+    """
+    path = state_path(DISMISSED_FILE)
+    first_run = not os.path.exists(path)
+    by_pane = {agent["pane_id"] for agent in agents}
+    with lock(DISMISSED_FILE) as handle:
+        saved = read_json(handle)
+        keep = {pane: seq for pane, seq in saved.items() if pane in by_pane}
+        if initialize or first_run:
+            for agent in agents:
+                seq = agent.get("completion_seq")
+                if agent.get("agent_status") == "idle" and seq is not None:
+                    keep[agent["pane_id"]] = seq
+        if keep != saved or first_run:
+            write_json(handle, keep)
+    return keep
+
+
 # --- live state ---------------------------------------------------------------
 
 def tab_positions() -> dict:
@@ -244,30 +297,36 @@ def live_state(agents: list, config: dict) -> dict:
     groups = status_groups(config["status_order"])
     return {"spaces": {s["workspace_id"]: i for i, s in enumerate(spaces)},
             "tabs": tab_positions(),
-            "snoozed": active_snoozes(agents, groups, time.time())}
+            "snoozed": active_snoozes(agents, groups, time.time()),
+            "dismissed": dismissed_records(agents)}
 
 
 # --- commands -----------------------------------------------------------------
 
-def sync(config: dict) -> int:
+def sync(config: dict, initialize: bool = False) -> int:
     # Serialize runs so the last one to report has read the newest state.
     with lock("sync.lock"):
-        return _sync(config)
+        return _sync(config, initialize)
 
 
-def _sync(config: dict) -> int:
+def _sync(config: dict, initialize: bool = False) -> int:
     groups = status_groups(config["status_order"])
     positions = tab_positions()
-    snoozed = active_snoozes(call("agent.list")["agents"], groups, time.time())
+    agents = call("agent.list")["agents"]
+    snoozed = active_snoozes(agents, groups, time.time())
+    dismissed = dismissed_records(agents, initialize)
+    by_pane = {agent["pane_id"]: agent for agent in agents}
     ok = True
     for pane in call("pane.list")["panes"]:
         if pane["tab_id"] not in positions:
             continue
         until = snoozed.get(pane["pane_id"])
+        agent = by_pane.get(pane["pane_id"], pane)
         want = {SNOOZE_TOKEN: "1" if until else "0",
                 LABEL_TOKEN: (time.strftime(config["snooze_label"], time.localtime(until))
                               if until else None),
                 STATUS_TOKEN: _rank(group_of(pane.get("agent_status"), groups)),
+                PENDING_TOKEN: "0" if is_pending(agent, dismissed) else "1",
                 TAB_TOKEN: _rank(positions[pane["tab_id"]])}
         have = pane.get("tokens") or {}
         if all(have.get(k) == v for k, v in want.items()):
@@ -308,9 +367,9 @@ def step(order: list, current: str | None, move: int) -> str | None:
 def navigate(config: dict, command: str) -> int:
     """top / next / prev.
 
-    Focusing a done agent turns it idle, which moves it in the queue. To keep
-    next/prev walking a steady list, the order shown at the previous step is
-    reused while the focus is still where that step put it.
+    Focusing a done agent turns it idle, which can move it within the pending
+    group. To keep next/prev walking a steady list, the order shown at the
+    previous step is reused while the focus is still where that step put it.
     """
     with lock("navigate.json") as handle:
         saved = read_json(handle)
@@ -362,6 +421,39 @@ def snooze(config: dict) -> int:
     return result
 
 
+def dismiss(config: dict) -> int:
+    pane = current_pane()
+    agents = call("agent.list")["agents"]
+    by_pane = {agent["pane_id"]: agent for agent in agents}
+    agent = by_pane.get(pane)
+    if agent is None:
+        print("agent-queue: the focused pane has no agent to dismiss", file=sys.stderr)
+        return 1
+    status = agent.get("agent_status")
+    if status not in ("done", "idle"):
+        print(f"agent-queue: only done or idle agents can be dismissed (status: {status})",
+              file=sys.stderr)
+        return 1
+    seq = agent.get("completion_seq")
+    if seq is None:
+        print("agent-queue: the focused agent has no completion_seq to dismiss",
+              file=sys.stderr)
+        return 1
+    dismissed = dismissed_records(agents)
+    restoring = dismissed.get(pane) == seq
+    with lock(DISMISSED_FILE) as handle:
+        saved = read_json(handle)
+        if restoring:
+            saved.pop(pane, None)
+        else:
+            saved[pane] = seq
+        write_json(handle, saved)
+    result = sync(config)
+    if not restoring:
+        navigate(config, "top")
+    return result
+
+
 def wake(config: dict, at: str) -> int:
     time.sleep(max(0.0, float(at) - time.time()))
     return sync(config)
@@ -373,16 +465,23 @@ def main(argv: list) -> int:
     except (ConfigError, tomllib.TOMLDecodeError) as err:
         print(f"agent-queue: {err}", file=sys.stderr)
         return 2
+    if argv == ["startup"]:
+        call("agent.view.set", {"source": "plugin:" + SOURCE, "label": "queue",
+                                "sort": view_sort(config)})
+        return sync(config, initialize=True)
     if argv in (["top"], ["next"], ["prev"]):
         return navigate(config, argv[0])
     if argv == ["sync"]:
         return sync(config)
     if argv == ["snooze"]:
         return snooze(config)
+    if argv == ["dismiss"]:
+        return dismiss(config)
     if len(argv) == 2 and argv[0] == "wake":
         return wake(config, argv[1])
     if argv:
-        print("usage: agent_queue.py [sync|top|next|prev|snooze|wake EPOCH]", file=sys.stderr)
+        print("usage: agent_queue.py [startup|sync|top|next|prev|snooze|dismiss|wake EPOCH]",
+              file=sys.stderr)
         return 2
     call("agent.view.set", {"source": "plugin:" + SOURCE, "label": "queue",
                             "sort": view_sort(config)})

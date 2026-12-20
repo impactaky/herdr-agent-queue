@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Host-free checks; never connects to a real Herdr socket."""
 import importlib.util
+import io
 import json
 import os
+from contextlib import redirect_stderr
 from pathlib import Path
 import sys
 import tempfile
@@ -17,9 +19,12 @@ aq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(aq)
 
 
-def agent(pane, status, seq, workspace="w1", tab="w1:t1"):
-    return {"pane_id": pane, "agent_status": status, "state_change_seq": seq,
-            "workspace_id": workspace, "tab_id": tab}
+def agent(pane, status, seq, workspace="w1", tab="w1:t1", completion=None):
+    value = {"pane_id": pane, "agent_status": status, "state_change_seq": seq,
+             "workspace_id": workspace, "tab_id": tab}
+    if completion is not None:
+        value["completion_seq"] = completion
+    return value
 
 
 class FakeHost:
@@ -75,13 +80,27 @@ class Env(unittest.TestCase):
         self.addCleanup(patcher.stop)
         os.environ.pop("HERDR_PANE_ID", None)
         os.environ.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
+        self.dismissed_path = Path(self.dir.name, "dismissed.json")
+        self.dismissed_path.write_text("{}")
 
     def write_config(self, text):
         Path(self.dir.name, "config.toml").write_text(text)
 
+    def set_dismissed(self, records):
+        self.dismissed_path.write_text(json.dumps(records))
+
+    def read_dismissed(self):
+        return json.loads(self.dismissed_path.read_text() or "{}")
+
     def run_with(self, host, *argv):
         with patch.object(aq, "call", host):
             return aq.main(list(argv))
+
+    def queue_order(self, host):
+        agents = host("agent.list")["agents"]
+        with patch.object(aq, "call", host):
+            live = aq.live_state(agents, aq.DEFAULTS)
+        return [a["pane_id"] for a in aq.queue(agents, live, aq.DEFAULTS)]
 
 
 class ConfigTest(Env):
@@ -124,6 +143,7 @@ class ViewTest(Env):
         self.assertEqual(view["sort"], [
             {"field": {"token": "agent_queue_snooze"}, "order": "asc"},
             {"field": {"token": "agent_queue_status"}, "order": "asc"},
+            {"field": {"token": "agent_queue_pending"}, "order": "asc"},
             {"field": "status", "order": "asc"},
             {"field": "workspace_order", "order": "asc"},
             {"field": {"token": "agent_queue_tab"}, "order": "asc"},
@@ -134,17 +154,17 @@ class ViewTest(Env):
         self.write_config('status_order = ["blocked", "idle", "done", "working", "unknown"]\n'
                           'then = ["oldest"]')
         sort = aq.view_sort(aq.load_config())
-        self.assertEqual(sort[2], {"field": "status", "order": "desc"})
-        self.assertEqual(sort[3:], [{"field": "state_change_seq", "order": "asc"}])
+        self.assertEqual(sort[3], {"field": "status", "order": "desc"})
+        self.assertEqual(sort[4:], [{"field": "state_change_seq", "order": "asc"}])
 
 
 AGENTS = [
     agent("w1:p1", "working", 50),
-    agent("w1:p2", "idle", 40, tab="w1:t2"),
-    agent("w1:p3", "done", 30, tab="w1:t2"),
+    agent("w1:p2", "idle", 40, tab="w1:t2", completion=2),
+    agent("w1:p3", "done", 30, tab="w1:t2", completion=3),
     agent("w2:p4", "blocked", 10, workspace="w2", tab="w2:t9"),
     agent("w1:p5", "unknown", 60),
-    agent("w1:p6", "done", 35),
+    agent("w1:p6", "done", 35, completion=6),
 ]
 TABS = ["w1:t2", "w1:t1", "w2:t9"]   # t2 was moved left of t1
 
@@ -152,7 +172,7 @@ TABS = ["w1:t2", "w1:t1", "w2:t9"]   # t2 was moved left of t1
 class QueueTest(Env):
     def order(self, config=None):
         live = {"spaces": {"w1": 0, "w2": 1}, "tabs": {t: i % 2 for i, t in enumerate(TABS)},
-                "snoozed": {}}
+                "snoozed": {}, "dismissed": {}}
         live["tabs"]["w2:t9"] = 0
         return [a["pane_id"] for a in aq.queue(AGENTS, live, config or aq.DEFAULTS)]
 
@@ -168,11 +188,25 @@ class QueueTest(Env):
         status_rank = {"blocked": 0, "done": 0, "idle": 1}  # name order inside a group
         def view_key(a):
             t = host.tokens[a["pane_id"]]
-            return (t["agent_queue_snooze"], t["agent_queue_status"], status_rank.get(a["agent_status"], 0),
+            return (t["agent_queue_snooze"], t["agent_queue_status"],
+                    t["agent_queue_pending"],
+                    status_rank.get(a["agent_status"], 0),
                     {"w1": 0, "w2": 1}[a["workspace_id"]], t["agent_queue_tab"],
                     -a["state_change_seq"])
         expected = [a["pane_id"] for a in sorted(AGENTS, key=view_key)]
         self.assertEqual(self.order(), expected)
+
+    def test_blocked_stays_first_and_snoozed_stays_last(self):
+        agents = [
+            agent("w1:p1", "done", 10, completion=1),
+            agent("w1:p2", "blocked", 20, tab="w1:t2"),
+            agent("w1:p3", "idle", 30, tab="w1:t2", completion=2),
+            agent("w1:p4", "blocked", 40, tab="w1:t2"),
+        ]
+        live = {"spaces": {"w1": 0}, "tabs": {"w1:t1": 1, "w1:t2": 0},
+                "snoozed": {"w1:p4": 1000}, "dismissed": {"w1:p3": 2}}
+        order = [a["pane_id"] for a in aq.queue(agents, live, aq.DEFAULTS)]
+        self.assertEqual(order, ["w1:p2", "w1:p1", "w1:p3", "w1:p4"])
 
 
 class SyncTest(Env):
@@ -181,8 +215,10 @@ class SyncTest(Env):
         self.assertEqual(self.run_with(host, "sync"), 0)
         self.assertEqual(host.tokens["w1:p3"],
                          {"agent_queue_snooze": "0", "agent_queue_snoozed": None,
-                          "agent_queue_status": "0001", "agent_queue_tab": "0000"})
+                          "agent_queue_status": "0001", "agent_queue_pending": "0",
+                          "agent_queue_tab": "0000"})
         self.assertEqual(host.tokens["w1:p1"]["agent_queue_status"], "0002")
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "1")
         self.assertEqual(host.tokens["w1:p1"]["agent_queue_tab"], "0001")
         self.assertEqual(host.tokens["w1:p5"]["agent_queue_status"], "0003")
         written = len(host.methods("pane.report_metadata"))
@@ -323,17 +359,189 @@ class SnoozeTest(Env):
         with self.assertRaises(aq.ConfigError):
             aq.load_config()
 
+    def test_focus_keeps_snooze_and_expiry_returns_pending_above_dismissed(self):
+        agents = [
+            agent("w1:p1", "done", 10, completion=5),
+            agent("w1:p2", "idle", 20, tab="w1:t2", completion=4),
+        ]
+        self.set_dismissed({"w1:p2": 4})
+        self.host = FakeHost(agents, TABS, focused="w1:p1")
+        self.assertEqual(self.snooze("w1:p1"), 0)
+        self.assertEqual(self.host.focused, "w1:p2")
+        self.assertEqual(self.order()[-1], "w1:p1")
+        self.assertEqual(self.host.tokens["w1:p1"]["agent_queue_snooze"], "1")
+        self.host("agent.focus", {"target": "w1:p1"})  # done -> idle
+        self.assertEqual(self.host.agents[0]["agent_status"], "idle")
+        self.run_with(self.host, "sync")
+        self.assertEqual(self.order()[-1], "w1:p1")
+        self.assertEqual(self.host.tokens["w1:p1"]["agent_queue_snooze"], "1")
+        self.now += 1801
+        self.run_with(self.host, "sync")
+        self.assertEqual(self.order(), ["w1:p1", "w1:p2"])
+        self.assertEqual(self.host.tokens["w1:p1"]["agent_queue_snooze"], "0")
+        self.assertEqual(self.host.tokens["w1:p1"]["agent_queue_pending"], "0")
+        self.assertEqual(self.host.tokens["w1:p2"]["agent_queue_pending"], "1")
+
+    def test_dismiss_does_not_wake_a_snoozed_agent(self):
+        self.host = FakeHost([
+            agent("w1:p1", "done", 10, completion=5),
+            agent("w1:p2", "done", 20, tab="w1:t2", completion=6),
+        ], TABS, focused="w1:p1")
+        self.snooze("w1:p1")
+        self.host.focused = "w1:p1"
+        self.assertEqual(self.run_with(self.host, "dismiss"), 0)
+        self.assertEqual(self.order()[-1], "w1:p1")
+        self.assertEqual(self.host.tokens["w1:p1"]["agent_queue_snooze"], "1")
+        self.assertEqual(self.host.tokens["w1:p1"]["agent_queue_pending"], "1")
+
+
+class PendingTest(Env):
+    def test_opened_done_stays_above_dismissed_idle_in_queue_and_view(self):
+        host = FakeHost([
+            agent("w1:p1", "done", 10, completion=5),
+            agent("w1:p2", "idle", 20, tab="w1:t2", completion=4),
+        ], TABS, focused="w1:p1")
+        self.set_dismissed({"w1:p2": 4})
+        self.assertEqual(self.run_with(host), 0)
+        (view,) = host.methods("agent.view.set")
+        self.assertEqual(view["sort"][2],
+                         {"field": {"token": "agent_queue_pending"}, "order": "asc"})
+        self.assertEqual(self.run_with(host, "top"), 0)
+        self.assertEqual(host.agents[0]["agent_status"], "idle")
+        self.assertEqual(self.run_with(host, "sync"), 0)
+        self.assertEqual(self.queue_order(host), ["w1:p1", "w1:p2"])
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "0")
+        self.assertEqual(host.tokens["w1:p2"]["agent_queue_pending"], "1")
+
+
+class DismissTest(Env):
+    def test_dismiss_moves_to_dismissed_position_and_focuses_new_top(self):
+        host = FakeHost([
+            agent("w1:p1", "done", 10, completion=5),
+            agent("w1:p2", "done", 20, tab="w1:t2", completion=6),
+            agent("w1:p3", "idle", 30, completion=4),
+        ], TABS, focused="w1:p1")
+        self.set_dismissed({"w1:p3": 4})
+        self.assertEqual(self.run_with(host, "dismiss"), 0)
+        self.assertEqual(host.focused, "w1:p2")
+        self.assertEqual(host.methods("agent.focus"), [{"target": "w1:p2"}])
+        self.assertEqual(self.read_dismissed(), {"w1:p3": 4, "w1:p1": 5})
+        self.assertEqual(self.run_with(host, "sync"), 0)
+        self.assertEqual(self.queue_order(host), ["w1:p2", "w1:p1", "w1:p3"])
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "1")
+        self.assertEqual(host.tokens["w1:p2"]["agent_queue_pending"], "0")
+
+    def test_advancing_completion_seq_returns_dismissed_agent_to_pending(self):
+        host = FakeHost([
+            agent("w1:p1", "done", 10, completion=5),
+            agent("w1:p2", "idle", 20, tab="w1:t2", completion=4),
+            agent("w1:p3", "blocked", 30),
+        ], TABS, focused="w1:p1")
+        self.set_dismissed({"w1:p2": 4})
+        self.assertEqual(self.run_with(host, "dismiss"), 0)
+        self.assertEqual(host.focused, "w1:p3")
+        self.assertEqual(self.read_dismissed(), {"w1:p2": 4, "w1:p1": 5})
+        self.assertEqual(self.queue_order(host), ["w1:p3", "w1:p1", "w1:p2"])
+        host.agents[0]["agent_status"] = "working"
+        self.assertEqual(self.run_with(host, "sync"), 0)
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "1")
+        host.agents[0]["agent_status"] = "done"
+        host.agents[0]["completion_seq"] = 7
+        self.assertEqual(self.run_with(host, "sync"), 0)
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "0")
+        self.assertEqual(self.queue_order(host), ["w1:p3", "w1:p1", "w1:p2"])
+
+    def test_dismiss_on_dismissed_agent_restores_pending_without_moving_focus(self):
+        host = FakeHost([
+            agent("w1:p1", "done", 10, completion=5),
+            agent("w1:p2", "idle", 20, tab="w1:t2", completion=4),
+            agent("w1:p3", "done", 30, completion=7),
+        ], TABS, focused="w1:p2")
+        self.set_dismissed({"w1:p1": 5, "w1:p2": 4})
+        self.assertEqual(self.run_with(host, "dismiss"), 0)
+        self.assertEqual(host.focused, "w1:p2")
+        self.assertEqual(host.methods("agent.focus"), [])
+        self.assertEqual(self.read_dismissed(), {"w1:p1": 5})
+        self.assertEqual(self.run_with(host, "sync"), 0)
+        self.assertEqual(self.queue_order(host), ["w1:p3", "w1:p2", "w1:p1"])
+        self.assertEqual(host.tokens["w1:p2"]["agent_queue_pending"], "0")
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "1")
+
+    def test_dismiss_refuses_without_changing_state(self):
+        self.dismissed_path.write_text('{"w1:keep": 1}')
+        cases = {
+            "no agent": ([agent("w1:p1", "done", 10, completion=5)], "w1:shell"),
+            "working": ([agent("w1:p1", "working", 10)], "w1:p1"),
+            "blocked": ([agent("w1:p1", "blocked", 10)], "w1:p1"),
+            "no completion_seq": ([agent("w1:p1", "done", 10)], "w1:p1"),
+            "idle no completion_seq": ([agent("w1:p1", "idle", 10)], "w1:p1"),
+        }
+        for name, (agents, focused) in cases.items():
+            with self.subTest(name):
+                host = FakeHost(agents, TABS, focused=focused)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(self.run_with(host, "dismiss"), 1)
+                self.assertTrue(err.getvalue().strip())
+                self.assertEqual(host.methods("agent.focus"), [])
+                self.assertEqual(host.methods("pane.report_metadata"), [])
+                self.assertEqual(self.dismissed_path.read_text(), '{"w1:keep": 1}')
+
+
+class StartupTest(Env):
+    def test_startup_marks_idle_dismissed_and_keeps_done_pending(self):
+        host = FakeHost([
+            agent("w1:p1", "idle", 10, completion=4),
+            agent("w1:p2", "done", 20, tab="w1:t2", completion=5),
+            agent("w1:p3", "idle", 30, tab="w1:t2"),
+        ], TABS)
+        self.set_dismissed({"w1:p1": 1, "gone:p9": 2})
+        self.assertEqual(self.run_with(host, "startup"), 0)
+        self.assertEqual(self.read_dismissed(), {"w1:p1": 4})
+        self.assertEqual(host.tokens["w1:p2"]["agent_queue_pending"], "0")
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "1")
+        self.assertEqual(self.queue_order(host), ["w1:p2", "w1:p3", "w1:p1"])
+
+    def test_first_run_without_dismissed_file_marks_idle_dismissed(self):
+        self.dismissed_path.unlink()
+        host = FakeHost([
+            agent("w1:p1", "done", 10, completion=5),
+            agent("w1:p2", "idle", 20, tab="w1:t2", completion=4),
+        ], TABS)
+        self.assertEqual(self.run_with(host), 0)
+        self.assertEqual(self.read_dismissed(), {"w1:p2": 4})
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "0")
+        self.assertEqual(host.tokens["w1:p2"]["agent_queue_pending"], "1")
+        self.assertEqual(self.queue_order(host), ["w1:p1", "w1:p2"])
+
+    def test_apply_with_existing_dismissed_file_keeps_idle_pending(self):
+        host = FakeHost([
+            agent("w1:p1", "idle", 10, tab="w1:t2", completion=5),
+            agent("w1:p2", "idle", 20, completion=4),
+        ], TABS)
+        self.set_dismissed({"w1:p2": 4})
+        self.assertEqual(self.run_with(host), 0)
+        self.assertEqual(self.read_dismissed(), {"w1:p2": 4})
+        self.assertEqual(host.tokens["w1:p1"]["agent_queue_pending"], "0")
+        self.assertEqual(host.tokens["w1:p2"]["agent_queue_pending"], "1")
+        self.assertEqual(self.queue_order(host), ["w1:p1", "w1:p2"])
+
 
 class ManifestTest(unittest.TestCase):
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / "herdr-plugin.toml").read_text())
         self.assertEqual(manifest["id"], "agent-queue")
+        self.assertEqual(manifest["version"], "0.2.0")
         self.assertEqual({a["id"] for a in manifest["actions"]},
-                         {"top", "next", "prev", "apply", "snooze"})
+                         {"top", "next", "prev", "apply", "snooze", "dismiss"})
         self.assertIn("pane.agent_status_changed", {e["on"] for e in manifest["events"]})
         self.assertFalse({"build", "hooks"} & manifest.keys())
         for entry in manifest["startup"] + manifest["events"] + manifest["actions"]:
             self.assertEqual(entry["command"][:2], ["python3", "agent_queue.py"])
+        self.assertEqual(manifest["startup"][0]["command"],
+                         ["python3", "agent_queue.py", "startup"])
+        apply = next(a for a in manifest["actions"] if a["id"] == "apply")
+        self.assertEqual(apply["command"], ["python3", "agent_queue.py"])
 
 
 if __name__ == "__main__":

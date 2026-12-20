@@ -1,15 +1,16 @@
 id = "agent-queue"
 name = "Agent queue"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.9.5"
-description = "Order the Agents sidebar as a queue of what to look at next (blocked, done, idle, working, unknown, then space and tab position), jump through it, and snooze agents you cannot act on yet."
+description = "Order the Agents sidebar as a queue of what to look at next (blocked, pending results that stay in place when opened until you reply or dismiss, dismissed results, working, unknown, then space and tab position), jump through it, dismiss handled agents, and snooze agents you cannot act on yet."
 platforms = ["linux"]
 
 # The view is lost when the server exits, so install it on every start.
+# Mark already-read idle agents dismissed so a restart does not bring them back.
 [[startup]]
-command = ["python3", "agent_queue.py"]
+command = ["python3", "agent_queue.py", "startup"]
 
-# Keep the status-group and tab-position tokens current.
+# Keep the status-group, pending and tab-position tokens current.
 [[events]]
 on = "pane.agent_status_changed"
 command = ["python3", "agent_queue.py", "sync"]
@@ -72,3 +73,10 @@ title = "Snooze this agent"
 description = "Move the focused agent to the end of the queue until it changes state or snooze_minutes pass, then focus the new top. Run again to wake it."
 contexts = ["pane"]
 command = ["python3", "agent_queue.py", "snooze"]
+
+[[actions]]
+id = "dismiss"
+title = "Dismiss this agent"
+description = "Mark the focused done or idle agent handled and focus the new top. Run again on a dismissed agent to make it pending."
+contexts = ["pane"]
+command = ["python3", "agent_queue.py", "dismiss"]
