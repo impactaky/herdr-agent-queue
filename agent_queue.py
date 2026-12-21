@@ -261,7 +261,7 @@ def dismissed_records(agents: list, initialize: bool = False) -> dict:
     """Return {pane_id: completion_seq} dismissed, dropping gone panes.
 
     When initialize is true (startup), or when dismissed.json does not exist
-    yet (the first run after installing 0.2.0), idle agents with a
+    yet (the first run after installing 1.0.0), idle agents with a
     completion_seq are recorded as dismissed. Done agents stay pending.
     """
     path = state_path(DISMISSED_FILE)

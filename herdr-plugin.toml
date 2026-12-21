@@ -1,6 +1,6 @@
 id = "agent-queue"
 name = "Agent queue"
-version = "0.2.0"
+version = "1.0.0"
 min_herdr_version = "0.9.5"
 description = "Order the Agents sidebar as a queue of what to look at next (blocked, pending results that stay in place when opened until you reply or dismiss, dismissed results, working, unknown, then space and tab position), jump through it, dismiss handled agents, and snooze agents you cannot act on yet."
 platforms = ["linux"]

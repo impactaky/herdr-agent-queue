@@ -531,7 +531,7 @@ class ManifestTest(unittest.TestCase):
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / "herdr-plugin.toml").read_text())
         self.assertEqual(manifest["id"], "agent-queue")
-        self.assertEqual(manifest["version"], "0.2.0")
+        self.assertEqual(manifest["version"], "1.0.0")
         self.assertEqual({a["id"] for a in manifest["actions"]},
                          {"top", "next", "prev", "apply", "snooze", "dismiss"})
         self.assertIn("pane.agent_status_changed", {e["on"] for e in manifest["events"]})
